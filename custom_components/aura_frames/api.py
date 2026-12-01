@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -15,6 +16,7 @@ from .const import (
     APP_IDENTIFIER,
     CONF_AUTH_TOKEN,
     CONF_USER_ID,
+    CONNECT_RETRY_DELAYS_SECONDS,
     DEFAULT_LOCALE,
     LOGIN_COOLDOWN_SECONDS,
     USER_AGENT,
@@ -29,6 +31,10 @@ class AuraAuthError(Exception):
 
 class AuraApiError(Exception):
     """Raised when an API request fails."""
+
+
+class _NotConnected(Exception):
+    """Raised inside the client when a request never reached the server."""
 
 
 class AuraClient:
@@ -148,7 +154,46 @@ class AuraClient:
         params: dict[str, str] | None = None,
         authenticated: bool = True,
     ) -> Any:
-        """Perform one HTTP request against the Aura API."""
+        """Perform one HTTP request against the Aura API.
+
+        A request that never got a connection is tried again a couple of
+        times: nothing reached the server, so repeating it cannot do anything
+        twice. Everything else -- a timeout after the request went out, an
+        error status -- is reported straight away.
+        """
+        for delay in CONNECT_RETRY_DELAYS_SECONDS:
+            try:
+                return await self._send_once(
+                    method,
+                    path,
+                    json=json,
+                    params=params,
+                    authenticated=authenticated,
+                )
+            except _NotConnected as err:
+                _LOGGER.debug(
+                    "Aura API unreachable (%s), trying again in %s s",
+                    err.__cause__,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+        try:
+            return await self._send_once(
+                method, path, json=json, params=params, authenticated=authenticated
+            )
+        except _NotConnected as err:
+            raise AuraApiError(str(err)) from err.__cause__
+
+    async def _send_once(
+        self,
+        method: str,
+        path: str,
+        *,
+        json: dict[str, Any] | None,
+        params: dict[str, str] | None,
+        authenticated: bool,
+    ) -> Any:
+        """Perform one HTTP request, once."""
         url = f"{API_BASE_URL}{path}"
         try:
             async with self._session.request(
@@ -176,6 +221,8 @@ class AuraClient:
                     raise AuraApiError(message)
 
                 return body
+        except aiohttp.ClientConnectorError as err:
+            raise _NotConnected(f"Connection error: {err}") from err
         except (aiohttp.ClientError, TimeoutError) as err:
             raise AuraApiError(f"Connection error: {err}") from err
 

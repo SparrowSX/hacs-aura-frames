@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+from unittest.mock import MagicMock
+
+import aiohttp
 import pytest
 from pytest_homeassistant_custom_component.test_util.aiohttp import (
     AiohttpClientMocker,
     AiohttpClientMockResponse,
 )
 
-from custom_components.aura_frames.api import AuraAuthError, AuraClient
+from custom_components.aura_frames import api
+from custom_components.aura_frames.api import AuraApiError, AuraAuthError, AuraClient
 from custom_components.aura_frames.const import API_BASE_URL
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -226,3 +230,75 @@ async def test_a_session_rejected_again_later_is_not_renewed_again(
         call for call in aioclient_mock.mock_calls if "login" in str(call[1])
     ]
     assert len(logins) == 1
+
+
+def mock_unreachable_frame(
+    aioclient_mock: AiohttpClientMocker, failures: int
+) -> list[str]:
+    """Fail the first ``failures`` frame requests the way a DNS timeout does."""
+    calls: list[str] = []
+
+    async def respond(method, url, data):
+        if len(calls) < failures:
+            calls.append("unreachable")
+            raise aiohttp.ClientConnectorDNSError(
+                MagicMock(host="api.pushd.com", port=443, ssl="default"),
+                OSError("Timeout while contacting DNS servers"),
+            )
+        calls.append("ok")
+        return AiohttpClientMockResponse(
+            method, url, status=200, json={"frame": FRAME}
+        )
+
+    aioclient_mock.get(
+        f"{API_BASE_URL}/frames/{FRAME_ID}.json", side_effect=respond
+    )
+    return calls
+
+
+@pytest.fixture
+def no_retry_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Retry without waiting the real seconds in between."""
+    monkeypatch.setattr(api, "CONNECT_RETRY_DELAYS_SECONDS", (0, 0))
+
+
+@pytest.mark.usefixtures("no_retry_wait")
+async def test_a_request_that_never_connected_is_tried_again(
+    hass: HomeAssistant,
+    aioclient_mock: AiohttpClientMocker,
+) -> None:
+    """A dropped DNS lookup is not worth failing a switch-on over."""
+    calls = mock_unreachable_frame(aioclient_mock, failures=2)
+
+    frame = await build_client(hass).get_frame(FRAME_ID)
+
+    assert frame["num_assets"] == 7
+    assert calls == ["unreachable", "unreachable", "ok"]
+
+
+@pytest.mark.usefixtures("no_retry_wait")
+async def test_a_server_that_stays_unreachable_is_a_connection_error(
+    hass: HomeAssistant,
+    aioclient_mock: AiohttpClientMocker,
+) -> None:
+    """Three tries, then the error the caller has always seen."""
+    calls = mock_unreachable_frame(aioclient_mock, failures=10)
+
+    with pytest.raises(AuraApiError, match="Connection error"):
+        await build_client(hass).get_frame(FRAME_ID)
+
+    assert calls == ["unreachable"] * 3
+
+
+@pytest.mark.usefixtures("no_retry_wait")
+async def test_a_request_the_server_answered_is_not_repeated(
+    hass: HomeAssistant,
+    aioclient_mock: AiohttpClientMocker,
+) -> None:
+    """An error status reached the server; repeating it is not a repair."""
+    calls = mock_frame_responses(aioclient_mock, 500)
+
+    with pytest.raises(AuraApiError):
+        await build_client(hass).get_frame(FRAME_ID)
+
+    assert calls == [500]

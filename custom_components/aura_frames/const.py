@@ -79,6 +79,13 @@ ONLINE_GRACE_SECONDS = UPDATE_INTERVAL_SECONDS * 3
 # just opened was rejected.
 LOGIN_COOLDOWN_SECONDS = 300
 
+# How long to wait before each repeat of a request that never reached the
+# Aura server -- a DNS lookup that timed out, a connection that was refused.
+# The host's DNS drops a lookup every so often, and a switch-on that fails on
+# one of those is a frame left dark for nothing. A request that got as far as
+# the server is never repeated.
+CONNECT_RETRY_DELAYS_SECONDS = (2, 5)
+
 # Aura stores the display schedule as two wall-clock times carrying an epoch
 # date and a ``Z`` it does not mean. The pair delimits the frame's sleep
 # window -- the display is dark from the off time until the on time -- and the

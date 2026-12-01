@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from datetime import datetime, timedelta, timezone
@@ -89,6 +90,12 @@ class AuraFramesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # non-string id.
         self.frame_id: str = str(entry.data[CONF_FRAME_ID])
         self._bridged_failures = 0
+        # Presses arrive faster than the frame is written: a motion sensor
+        # and a presence sensor firing in the same second send two turn_on
+        # calls, each a read and a write against the cloud. Taking them one at
+        # a time keeps them from interleaving, and lets the second see what
+        # the first did.
+        self._switch_lock = asyncio.Lock()
         super().__init__(
             hass,
             _LOGGER,
@@ -362,20 +369,52 @@ class AuraFramesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def async_turn_off(self) -> None:
         """Take the display down, by whichever means the mode calls for."""
-        if self.wanted_mode == DISPLAY_MODE_MANUAL:
-            await self._async_write_manual(wanted_on=False)
-            return
-        await self._async_move_edge(
-            moved="off_at", power_state=POWER_STATE_FORCED_OFF
-        )
+        async with self._switch_lock:
+            if self.wanted_mode == DISPLAY_MODE_MANUAL:
+                if not self._manual_press_needed(wanted_on=False):
+                    return
+                await self._async_write_manual(wanted_on=False)
+                return
+            await self._async_move_edge(
+                moved="off_at", power_state=POWER_STATE_FORCED_OFF
+            )
 
     async def async_turn_on(self) -> None:
         """Light the display, by whichever means the mode calls for."""
-        if self.wanted_mode == DISPLAY_MODE_MANUAL:
-            await self._async_write_manual(wanted_on=True)
-            return
-        await self._async_move_edge(
-            moved="on_at", power_state=POWER_STATE_FORCED_ON
+        async with self._switch_lock:
+            if self.wanted_mode == DISPLAY_MODE_MANUAL:
+                if not self._manual_press_needed(wanted_on=True):
+                    return
+                await self._async_write_manual(wanted_on=True)
+                return
+            await self._async_move_edge(
+                moved="on_at", power_state=POWER_STATE_FORCED_ON
+            )
+
+    def _manual_press_needed(self, *, wanted_on: bool) -> bool:
+        """Return whether a press in manual mode has anything to write.
+
+        Automations press the switch far more often than its state changes --
+        every motion in the hall is a turn_on -- and each press is two cloud
+        requests. In manual mode a press can be skipped when Home Assistant
+        already wants that state and the last reading shows the frame holding
+        it, because every poll checks the frame and writes it back if it has
+        left. The schedule modes have no such check, so there a press always
+        writes; see _async_move_edge.
+        """
+        if self.display_wanted_on != wanted_on:
+            return True
+        return not self._holds_manual_window(self.data or {}, wanted_on)
+
+    def _holds_manual_window(
+        self, frame: dict[str, Any], wanted_on: bool
+    ) -> bool:
+        """Return whether the frame runs the window that holds this state."""
+        times = self._manual_times(wanted_on)
+        return (
+            frame.get("scheduled_display_sleep") is True
+            and wall_clock(frame.get(SCHEDULE_FIELD_OFF)) == times["off_at"]
+            and wall_clock(frame.get(SCHEDULE_FIELD_ON)) == times["on_at"]
         )
 
     async def _async_write_manual(self, *, wanted_on: bool) -> None:
@@ -388,14 +427,24 @@ class AuraFramesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """
         frame = await self.client.get_frame(self.frame_id)
         time_zone = frame.get("time_zone") or "Europe/Berlin"
-        await self.client.update_frame(
-            self.frame_id,
-            self._schedule_write(
-                sleep=True,
-                time_zone=time_zone,
-                **self._manual_times(wanted_on),
-            ),
+        payload = self._schedule_write(
+            sleep=True,
+            time_zone=time_zone,
+            **self._manual_times(wanted_on),
         )
+        await self.client.update_frame(self.frame_id, payload)
+        # Note what was written in the last reading straight away. The
+        # refresh below is debounced, so a press right behind this one could
+        # otherwise still see the old window and write it all again.
+        if self.data is not None:
+            self.data = {
+                **self.data,
+                **{
+                    key: value
+                    for key, value in payload.items()
+                    if key != "user_set_time_zone"
+                },
+            }
         self._persist(
             **{
                 STORAGE_POWER_STATE: (
@@ -422,13 +471,10 @@ class AuraFramesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self.wanted_mode != DISPLAY_MODE_MANUAL:
             return None
 
-        times = self._manual_times(self.display_wanted_on)
-        if (
-            frame.get("scheduled_display_sleep") is True
-            and wall_clock(frame.get(SCHEDULE_FIELD_OFF)) == times["off_at"]
-            and wall_clock(frame.get(SCHEDULE_FIELD_ON)) == times["on_at"]
-        ):
+        if self._holds_manual_window(frame, self.display_wanted_on):
             return None
+
+        times = self._manual_times(self.display_wanted_on)
 
         time_zone = frame.get("time_zone") or "Europe/Berlin"
         payload = self._schedule_write(

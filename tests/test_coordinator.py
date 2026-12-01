@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 from unittest.mock import AsyncMock, MagicMock
 
@@ -671,6 +672,75 @@ async def test_a_failed_correction_does_not_fail_the_poll(
     await hass.async_block_till_done()
 
     assert hass.states.get(switch_entity_id(hass)).state == "on"
+
+
+async def test_a_manual_press_the_frame_already_holds_costs_nothing(
+    hass: HomeAssistant,
+    init_integration: MockConfigEntry,
+    mock_client: AsyncMock,
+    frame: dict,
+) -> None:
+    """Every motion in the hall is a turn_on; most of them change nothing.
+
+    Each one used to be a read and a write against the cloud, and with the
+    host's DNS dropping a lookup now and then, it was always a switch-on that
+    failed. The poll holds the frame in manual mode, so a press for the state
+    it already holds has nothing to add.
+    """
+    manual_mode(hass, init_integration)
+    frame["scheduled_display_off_at"] = "1969-12-31T02:59:00.000Z"
+    frame["scheduled_display_on_at"] = "1969-12-31T03:00:00.000Z"
+    async_fire_time_changed(
+        hass, dt_util.utcnow() + timedelta(seconds=UPDATE_INTERVAL_SECONDS + 1)
+    )
+    await hass.async_block_till_done()
+    mock_client.get_frame.reset_mock()
+    mock_client.update_frame.reset_mock()
+
+    await hass.services.async_call(
+        "switch", "turn_on", {"entity_id": switch_entity_id(hass)}, blocking=True
+    )
+
+    mock_client.get_frame.assert_not_called()
+    mock_client.update_frame.assert_not_called()
+
+
+async def test_a_manual_press_writes_when_the_frame_has_left_the_window(
+    hass: HomeAssistant,
+    init_integration: MockConfigEntry,
+    mock_client: AsyncMock,
+) -> None:
+    """Skipping is only for a frame seen holding the state; this one is not."""
+    manual_mode(hass, init_integration)
+    mock_client.update_frame.reset_mock()
+
+    await hass.services.async_call(
+        "switch", "turn_on", {"entity_id": switch_entity_id(hass)}, blocking=True
+    )
+
+    written = mock_client.update_frame.call_args.args[1]
+    assert written["scheduled_display_off_at"] == "1969-12-31T02:59:00.000Z"
+
+
+async def test_presses_at_once_are_taken_one_at_a_time(
+    hass: HomeAssistant,
+    init_integration: MockConfigEntry,
+    mock_client: AsyncMock,
+    frame: dict,
+) -> None:
+    """Two sensors firing in the same second make one write, not two."""
+    manual_mode(hass, init_integration)
+    mock_client.update_frame.reset_mock()
+    # Let the frame take what is written, as the real one does, so the
+    # refresh after the first press does not find it drifted.
+    mock_client.update_frame.side_effect = (
+        lambda frame_id, payload: frame.update(payload) or {"frame": frame}
+    )
+    coordinator: AuraFramesCoordinator = init_integration.runtime_data
+
+    await asyncio.gather(coordinator.async_turn_on(), coordinator.async_turn_on())
+
+    assert mock_client.update_frame.call_count == 1
 
 
 async def test_a_wanted_time_in_manual_mode_is_only_kept(
