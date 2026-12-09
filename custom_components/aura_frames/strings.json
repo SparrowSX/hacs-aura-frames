@@ -51,6 +51,11 @@
         "name": "Send schedule"
       }
     },
+    "image": {
+      "current_photo": {
+        "name": "Current photo"
+      }
+    },
     "select": {
       "display_mode": {
         "name": "Display mode",

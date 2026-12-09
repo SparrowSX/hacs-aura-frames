@@ -14,6 +14,7 @@ Home Assistant custom integration to control [Aura](https://auraframes.com) digi
 - Display mode select: the frame's automatic mode, its schedule, or manual
 - Manual mode holds the display where the switch says, poll by poll
 - Online status, current photo, photo count, Wi-Fi network sensors
+- The current photo as an image entity, ready for a picture card
 - Config flow with email/password login
 - German and English translations, including automatic re-authentication
 - Keeps serving the last reading across a brief API or DNS outage

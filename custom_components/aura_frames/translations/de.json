@@ -51,6 +51,11 @@
         "name": "Zeitplan senden"
       }
     },
+    "image": {
+      "current_photo": {
+        "name": "Aktuelles Foto"
+      }
+    },
     "select": {
       "display_mode": {
         "name": "Anzeigemodus",
