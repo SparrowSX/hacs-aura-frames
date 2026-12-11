@@ -6,6 +6,7 @@ import asyncio
 import logging
 import re
 from datetime import datetime, timedelta, timezone
+from time import monotonic
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -17,6 +18,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .api import AuraApiError, AuraAuthError, AuraClient
 from .const import (
+    BRIDGED_OUTAGE_SECONDS,
     CONF_FRAME_ID,
     DISPLAY_MODE_AUTOMATIC,
     DISPLAY_MODE_MANUAL,
@@ -24,17 +26,20 @@ from .const import (
     DOMAIN,
     MANUAL_WINDOW_END,
     MANUAL_WINDOW_START,
-    MAX_BRIDGED_POLL_FAILURES,
     ONLINE_GRACE_SECONDS,
     POWER_STATE_FORCED_OFF,
     POWER_STATE_FORCED_ON,
     POWER_STATE_NORMAL,
+    REQUESTED_UPDATE_FLOOR_SECONDS,
     SCHEDULE_EPOCH_DATE,
     SCHEDULE_NEXT_DAY_DATE,
+    SLIDESHOW_INTERVAL_FIELD,
     STORAGE_DISPLAY_MODE,
     STORAGE_POWER_STATE,
     STORAGE_WANTED_OFF,
     STORAGE_WANTED_ON,
+    UPDATE_INTERVAL_DARK_SECONDS,
+    UPDATE_INTERVAL_FLOOR_SECONDS,
     UPDATE_INTERVAL_SECONDS,
 )
 
@@ -89,7 +94,10 @@ class AuraFramesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Entries created before the config flow normalized this may hold a
         # non-string id.
         self.frame_id: str = str(entry.data[CONF_FRAME_ID])
-        self._bridged_failures = 0
+        # When the frame was last read, on a clock that cannot jump. Both
+        # the floor under asked-for updates and the span a failed poll may
+        # be bridged for are measured against it.
+        self._last_read: float | None = None
         # Presses arrive faster than the frame is written: a motion sensor
         # and a presence sensor firing in the same second send two turn_on
         # calls, each a read and a write against the cloud. Taking them one at
@@ -223,28 +231,109 @@ class AuraFramesCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # happen. The heartbeat in that stale reading keeps ageing, so
             # the online sensor still reports the frame as offline once the
             # outage outlasts its grace window.
-            if self.data is not None and (
-                self._bridged_failures < MAX_BRIDGED_POLL_FAILURES
+            #
+            # How long it is bridged is a span, not a number of failed
+            # polls: the poll rate follows the frame's slideshow, so a count
+            # would bridge quarter of an hour on one frame and three minutes
+            # on another.
+            if (
+                self.data is not None
+                and self._last_read is not None
+                and (age := monotonic() - self._last_read) < BRIDGED_OUTAGE_SECONDS
             ):
-                self._bridged_failures += 1
                 _LOGGER.debug(
-                    "Aura poll %s of at most %s failed, keeping the last "
-                    "reading: %s",
-                    self._bridged_failures,
-                    MAX_BRIDGED_POLL_FAILURES,
+                    "Aura poll failed, keeping a reading %.0f s old for up "
+                    "to %s s: %s",
+                    age,
+                    BRIDGED_OUTAGE_SECONDS,
                     err,
                 )
                 return self.data
             raise UpdateFailed(str(err)) from err
 
-        self._bridged_failures = 0
+        self._last_read = monotonic()
         if _LOGGER.isEnabledFor(logging.DEBUG):
             _LOGGER.debug("Aura frame settings: %s", self._settings_of(frame))
+        self._pace_the_poll(frame)
         self._adopt_wanted_times(frame)
         if (held := await self._async_hold_the_manual_state(frame)) is not None:
             frame = {**frame, **held}
         self._async_sync_device(frame)
         return frame
+
+    async def async_update_on_request(self) -> bool:
+        """Read the frame because someone asked, but not too often.
+
+        This is what ``homeassistant.update_entity`` reaches, so it is the
+        way a dashboard can fetch the current photo on a tap instead of
+        waiting for the next poll. It is also the way a view holding several
+        of these entities, or a card tapped twice, could turn into a burst of
+        requests against an API that was written for a phone app -- hence the
+        floor: a reading younger than it answers the question already, and
+        the request is dropped rather than queued.
+
+        Returns whether the frame was read, which is what the tests go by.
+        """
+        if self._last_read is not None and (
+            (age := monotonic() - self._last_read) < REQUESTED_UPDATE_FLOOR_SECONDS
+        ):
+            _LOGGER.debug(
+                "Aura update was asked for, but the reading is %.0f s old "
+                "and the floor is %s s -- keeping it",
+                age,
+                REQUESTED_UPDATE_FLOOR_SECONDS,
+            )
+            return False
+        await self.async_request_refresh()
+        return True
+
+    def _pace_the_poll(self, frame: dict[str, Any]) -> None:
+        """Pace the poll by how much there is to see.
+
+        The image entity can only be as fresh as the poll that feeds it, and
+        what makes it go stale is the frame advancing on its own. The frame
+        reports that setting in ``slideshow_interval``, so the rate follows
+        it instead of a fixed number: half a cycle, which keeps the lag under
+        half a photo, bounded at both ends by the constants. A frame that is
+        read every five minutes while it changes every ten is already finer
+        than it needs to be, and nothing changes for it.
+
+        A missing or nonsensical value means the plain interval. Aura's app
+        writes the field, so it can be turned off or absent on a frame this
+        has never been seen on, and a slideshow of zero seconds is no reason
+        to poll as fast as the floor allows.
+
+        A display Home Assistant is holding off needs none of that: a dark
+        frame shows no photo to be behind on. That is the only dark state
+        there is to go by -- the record says nothing about whether the
+        display is lit -- so this slows down for the switch, not for the
+        frame.
+        """
+        cycle = frame.get(SLIDESHOW_INTERVAL_FIELD)
+        if not self.display_wanted_on:
+            wanted = UPDATE_INTERVAL_DARK_SECONDS
+            because = "the display is being held off"
+        elif (
+            isinstance(cycle, bool)
+            or not isinstance(cycle, (int, float))
+            or cycle <= 0
+        ):
+            wanted = UPDATE_INTERVAL_SECONDS
+            because = f"the slideshow reports {cycle!r}"
+        else:
+            wanted = min(
+                UPDATE_INTERVAL_SECONDS,
+                max(UPDATE_INTERVAL_FLOOR_SECONDS, int(cycle // 2)),
+            )
+            because = f"the slideshow runs at {cycle} s"
+        if self.update_interval == (interval := timedelta(seconds=wanted)):
+            return
+        _LOGGER.debug("Reading the Aura frame every %s s: %s", wanted, because)
+        # The setter alone does not reschedule anything: the coordinator
+        # reads it when it schedules the next refresh, which happens right
+        # after this poll returns. So the new rate is in force from the
+        # following cycle on, and no refresh is lost or doubled.
+        self.update_interval = interval
 
     @staticmethod
     def _settings_of(frame: dict[str, Any]) -> dict[str, Any]:

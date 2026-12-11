@@ -55,25 +55,66 @@ MANUAL_WINDOW_START = "02:59:00"
 MANUAL_WINDOW_END = "03:00:00"
 
 # Aura's API is the mobile app's, and the app only talks to it while
-# someone has it open. A frame that is polled around the clock sees far more
-# traffic on its account than Aura ever designed for, so poll at a rate that
-# still feels live for a photo frame and no faster.
-UPDATE_INTERVAL_SECONDS = 300
+# someone has it open. A frame polled around the clock sees far more traffic
+# on its account than Aura ever designed for, so this is the slowest the
+# poll ever gets and the rate used until the frame has been read once. A
+# minute is what the photo on the dashboard is worth: a frame set to change
+# every quarter of an hour would otherwise show a picture here that it left
+# behind five minutes ago.
+UPDATE_INTERVAL_SECONDS = 60
 
-# How many polls in a row may fail before the entities go unavailable.
-# A failed poll used to drop every entity straight to unavailable for a whole
-# interval, and a service call that lands in such a window is discarded by
-# Home Assistant with "entity not currently available" -- a scheduled
-# switch-on simply never happens. The frame's state hardly moves between
-# polls, so serving the last reading across a brief outage is both closer to
-# the truth and far less disruptive than going dark. Three polls bridges a
-# quarter of an hour, after which something is wrong enough to show.
-MAX_BRIDGED_POLL_FAILURES = 3
+# How fast the frame moves from one photo to the next, in seconds. The frame
+# reports its own slideshow setting, so the poll does not have to guess: a
+# slideshow quicker than two minutes pulls the poll down with it, and a
+# slower one leaves it at the interval above.
+SLIDESHOW_INTERVAL_FIELD = "slideshow_interval"
+
+# The fastest the poll may get, however short the slideshow is set. Half the
+# slideshow interval keeps what Home Assistant shows less than half a cycle
+# behind the frame, but a frame flipping every ten seconds must not turn
+# into a request every five.
+UPDATE_INTERVAL_FLOOR_SECONDS = 30
+
+# How often the frame is read while Home Assistant itself holds the display
+# off. Nothing moves on a dark frame: the slideshow stands still, so the
+# photo cannot go stale, and the heartbeat is all that is left worth
+# noticing. This is the one dark state worth trusting, because it is Home
+# Assistant's own doing. The frame's record carries no field for whether the
+# display is lit -- scripts/watch_frame.py watched all ninety of them while
+# the frame was switched off and on again at the device, and nothing but the
+# impression id moved -- so a frame darkened outside Home Assistant is
+# indistinguishable here from a lit one and keeps being read at full rate. A
+# press of the switch reads the frame itself, so the rate is back up as soon
+# as the display is wanted on, and a tapped dashboard card can still ask for
+# a reading in between.
+UPDATE_INTERVAL_DARK_SECONDS = 300
+
+# How recently the frame may have been read for an asked-for update to be
+# refused. Home Assistant's own homeassistant.update_entity service reaches
+# every entity of this integration, so a dashboard card can be wired to
+# fetch the current photo on a tap -- and a card tapped twice, or a view
+# holding several of these entities, must not turn into a burst of requests.
+# A reading younger than this answers the question already.
+REQUESTED_UPDATE_FLOOR_SECONDS = 30
+
+# How long a reading may be served after the requests behind it started
+# failing. A failed poll used to drop every entity straight to unavailable,
+# and a service call that lands in such a window is discarded by Home
+# Assistant with "entity not currently available" -- a scheduled switch-on
+# simply never happens. The frame's state hardly moves between polls, so
+# serving the last reading across a brief outage is both closer to the truth
+# and far less disruptive than going dark. A quarter of an hour of it, after
+# which something is wrong enough to show. This is a span and not a number
+# of failed polls, because the poll rate follows the slideshow and a count
+# would quietly mean a different span on every frame.
+BRIDGED_OUTAGE_SECONDS = 900
 
 # How stale the frame's own heartbeat may be before it counts as offline.
-# Polling every five minutes means the heartbeat read here is up to that old
-# already, so the window has to be a multiple of the interval.
-ONLINE_GRACE_SECONDS = UPDATE_INTERVAL_SECONDS * 3
+# Deliberately not derived from the poll interval: how often the frame
+# reports in is the frame's business, and a quicker poll here says nothing
+# about it. Reading more often than the frame checks in would only make the
+# online sensor flap.
+ONLINE_GRACE_SECONDS = 900
 
 # How long the client waits before opening another session after the one it
 # just opened was rejected.

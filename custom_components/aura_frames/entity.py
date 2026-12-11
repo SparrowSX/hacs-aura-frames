@@ -29,3 +29,16 @@ class AuraFrameEntity(CoordinatorEntity[AuraFramesCoordinator]):
             model=frame_model(frame),
             sw_version=frame.get("software_version"),
         )
+
+    async def async_update(self) -> None:
+        """Read the frame when homeassistant.update_entity asks.
+
+        The base class would hand every such call straight to the
+        coordinator. This integration puts a floor under them instead, so
+        that a dashboard card wired to update on a tap cannot outpace an API
+        that was written for a phone app. Every entity of the frame shares
+        the one floor, since they all come from the same single request.
+        """
+        if not self.enabled:
+            return
+        await self.coordinator.async_update_on_request()
