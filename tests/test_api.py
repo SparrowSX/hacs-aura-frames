@@ -52,20 +52,24 @@ def build_client(hass: HomeAssistant, **kwargs) -> AuraClient:
 
 
 def mock_frame_responses(
-    aioclient_mock: AiohttpClientMocker, *statuses: int
+    aioclient_mock: AiohttpClientMocker,
+    *statuses: int,
+    error_body: dict | None = None,
 ) -> list[int]:
     """Answer the single-frame endpoint with ``statuses``, in order.
 
-    Returns the list the calls are recorded in, so a test can count them.
+    ``error_body`` is what an error status answers with; whether the body of
+    a rejection mentions authentication is what tells an expired session
+    from a malformed request. Returns the list the calls are recorded in, so
+    a test can count them.
     """
     calls: list[int] = []
 
     async def respond(method, url, data):
         status = statuses[min(len(calls), len(statuses) - 1)]
         calls.append(status)
-        return AiohttpClientMockResponse(
-            method, url, status=status, json={"frame": FRAME}
-        )
+        body = error_body if status >= 400 and error_body else {"frame": FRAME}
+        return AiohttpClientMockResponse(method, url, status=status, json=body)
 
     aioclient_mock.get(
         f"{API_BASE_URL}/frames/{FRAME_ID}.json", side_effect=respond
@@ -175,6 +179,73 @@ async def test_a_session_rejected_twice_is_an_auth_error(
         await client.get_frame(FRAME_ID)
 
     assert calls == [401, 401]
+
+
+def logins(aioclient_mock: AiohttpClientMocker) -> int:
+    """Return how many sessions were opened, which is the cost to avoid."""
+    return sum(
+        1 for call in aioclient_mock.mock_calls if "/login.json" in str(call[1])
+    )
+
+
+async def test_a_four_hundred_about_the_token_renews_the_session(
+    hass: HomeAssistant,
+    aioclient_mock: AiohttpClientMocker,
+) -> None:
+    """Aura turns a session down with 400 as well, not only with 401.
+
+    Read as a plain API error, as it was until now, an expired session never
+    reached the reauth flow and the integration just kept failing.
+    """
+    calls = mock_frame_responses(
+        aioclient_mock, 400, 200, error_body={"message": "Invalid auth token"}
+    )
+    mock_login(aioclient_mock)
+    client = build_client(hass, email="someone@example.com", password="hunter2")
+
+    frame = await client.get_frame(FRAME_ID, ensure_schedule=False)
+
+    assert calls == [400, 200]
+    assert frame["num_assets"] == 7
+    assert logins(aioclient_mock) == 1
+
+
+async def test_a_four_hundred_about_the_payload_opens_no_session(
+    hass: HomeAssistant,
+    aioclient_mock: AiohttpClientMocker,
+) -> None:
+    """400 is also what a malformed request gets, and that is not a session.
+
+    Logging in again over a bad payload would open a session on the account
+    for nothing, and session churn is what sends the frame back to its
+    pairing screen.
+    """
+    calls = mock_frame_responses(
+        aioclient_mock,
+        400,
+        error_body={"message": "scheduled_display_on_at is not a time"},
+    )
+    mock_login(aioclient_mock)
+    client = build_client(hass, email="someone@example.com", password="hunter2")
+
+    with pytest.raises(AuraApiError):
+        await client.get_frame(FRAME_ID, ensure_schedule=False)
+
+    assert calls == [400]
+    assert logins(aioclient_mock) == 0
+
+
+async def test_a_wrong_password_is_an_auth_failure(
+    hass: HomeAssistant,
+    aioclient_mock: AiohttpClientMocker,
+) -> None:
+    """A login the API answers with 475 belongs in the reauth flow."""
+    aioclient_mock.post(
+        f"{API_BASE_URL}/login.json", status=475, json={"error": "bad password"}
+    )
+
+    with pytest.raises(AuraAuthError):
+        await build_client(hass).login("someone@example.com", "hunter1")
 
 
 async def test_a_client_without_credentials_cannot_renew(

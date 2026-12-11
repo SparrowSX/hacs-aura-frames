@@ -24,6 +24,39 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 
+# Not every rejected session comes back as 401 or 403. A login with a wrong
+# password is answered with 475, and a request whose auth headers the API
+# does not accept with 400 -- both observed against the live API and written
+# down in the OpenAPI description that zackwag/auraframes-swift derived from
+# Aura's own Android app. Read as a plain API error, an expired session would
+# never reach Home Assistant's reauth flow: the integration would simply go
+# on failing until somebody looked into it.
+_AUTH_STATUSES = frozenset({401, 403, 475})
+
+# 400 is also the answer to a request that is merely malformed, and taking
+# one of those for an expired session is not free: it opens another session
+# on the account, and that churn is what sends the frame back to its pairing
+# screen. So a 400 counts only when the request carried credentials and the
+# body itself speaks of authentication. Where it says nothing, the old
+# behaviour stands: a plain API error, and no new session.
+_AUTH_WORDS = (
+    "auth",
+    "token",
+    "credential",
+    "unauthorized",
+    "signature",
+    "password",
+)
+
+
+def _is_auth_failure(status: int, body: Any, *, authenticated: bool) -> bool:
+    """Return whether this error status means the session was turned down."""
+    if status in _AUTH_STATUSES:
+        return True
+    if status != 400 or not authenticated:
+        return False
+    return any(word in str(body).casefold() for word in _AUTH_WORDS)
+
 
 class AuraAuthError(Exception):
     """Raised when authentication fails."""
@@ -216,7 +249,9 @@ class AuraClient:
                         "Aura API error %s %s: %s", method, url, body
                     )
                     message = f"API request failed ({response.status}): {body}"
-                    if response.status in (401, 403):
+                    if _is_auth_failure(
+                        response.status, body, authenticated=authenticated
+                    ):
                         raise AuraAuthError(message)
                     raise AuraApiError(message)
 
