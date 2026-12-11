@@ -158,11 +158,77 @@ schedule running to send them to. They are written again when the schedule is
 picked. The Send schedule button follows the mode: it asserts the wanted
 schedule, or, in manual mode, the state.
 
+## How often the frame is read
+
+The frame is read every minute. That is what the photo on the dashboard is
+worth: a frame set to change every quarter of an hour would otherwise be
+showing a picture here that it moved on from five minutes ago.
+
+A quicker slideshow pulls the poll down with it. The frame reports how fast it
+moves from photo to photo, and a slideshow shorter than two minutes is read
+half that often -- so one set to a minute is polled every thirty seconds,
+which is as fast as this ever gets. Anything slower than two minutes leaves
+the poll at the minute above, since it is finer than the slideshow already.
+
+Changing the slideshow in the Aura app is enough; the next poll picks the new
+pace up. A frame that reports no slideshow setting is read every minute.
+
+What this buys is the current photo: the image entity can only be as fresh as
+the poll that feeds it, and pressing next or previous refreshes it at once
+anyway.
+
+### While the display is off
+
+A display this integration is holding off is read every five minutes instead.
+A dark frame has no photo that could go stale, and a press of the switch reads
+the frame itself, so the quicker rate is back as soon as there is something to
+see again.
+
+That covers the display being switched off in Home Assistant, and nothing else.
+Whether the frame is lit at this moment is not something the API reports:
+`scripts/watch_frame.py` watched all ninety fields of a frame's record while it
+was switched off and on again at the device, and nothing moved but the id of
+the last impression -- not the brightness, not the sleep flag, not the
+heartbeat. So a frame darkened in the Aura app or at the frame itself goes on
+being read at the full rate, and a frame woken that way reaches the dashboard
+no sooner than its next photo does. The display state here is the switch's own;
+the frame is never asked.
+
+### Reading it on demand
+
+Waiting for a poll is not the only way. Home Assistant's own
+`homeassistant.update_entity` reaches every entity of this integration and
+reads the frame there and then, so a card can fetch the current photo when it
+is tapped:
+
+```yaml
+type: picture-entity
+entity: image.flur_current_photo
+tap_action:
+  action: perform-action
+  perform_action: homeassistant.update_entity
+  target:
+    entity_id: image.flur_current_photo
+```
+
+The same call is what an automation uses to read the frame when a motion
+sensor says someone has walked in, which is the closest thing to polling only
+while somebody is looking. Home Assistant tells integrations nothing about
+dashboards being open, so a view cannot trigger this by itself.
+
+Asked-for updates have a floor of thirty seconds: a reading younger than that
+answers the question already, so the request is dropped rather than queued. A
+card tapped twice, or a view holding several of these entities, therefore
+costs one request, not several -- the API is the mobile app's, and it was
+never built to be asked on every screen refresh.
+
 ## Dropouts
 
-The frame is polled every five minutes. A failed request does not take the
-entities down with it: the coordinator serves the last reading for up to three
-polls in a row, and only then reports the frame as unavailable.
+A failed request does not take the entities down with it: the coordinator
+serves the last reading for up to a quarter of an hour, and only then reports
+the frame as unavailable. That is a span and not a number of failed polls,
+because the poll rate follows the slideshow -- counting them would quietly
+mean a different span on every frame.
 
 This matters beyond the gap in the history. While an entity is unavailable,
 Home Assistant discards service calls aimed at it -- "Referenced entities are
@@ -172,7 +238,9 @@ old is both closer to the truth and far less disruptive than going dark.
 
 The online sensor is not fooled by this: the heartbeat in a stale reading keeps
 ageing, so it reports the frame as offline once an outage outlasts its grace
-window.
+window. That window is a quarter of an hour and does not follow the poll rate
+-- how often the frame reports in is the frame's own business, and reading it
+more often says nothing about it.
 
 ## What the frame is doing
 

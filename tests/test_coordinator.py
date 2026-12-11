@@ -7,6 +7,7 @@ from datetime import timedelta
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from freezegun.api import FrozenDateTimeFactory
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
     async_fire_time_changed,
@@ -15,24 +16,29 @@ from pytest_homeassistant_custom_component.common import (
 from custom_components.aura_frames.api import AuraApiError, AuraAuthError
 from custom_components.aura_frames.coordinator import AuraFramesCoordinator
 from custom_components.aura_frames.const import (
+    BRIDGED_OUTAGE_SECONDS,
     CONF_AUTH_TOKEN,
     DISPLAY_MODE_MANUAL,
     CONF_USER_ID,
     DOMAIN,
-    MAX_BRIDGED_POLL_FAILURES,
+    ONLINE_GRACE_SECONDS,
     POWER_STATE_FORCED_OFF,
     POWER_STATE_FORCED_ON,
     POWER_STATE_NORMAL,
+    REQUESTED_UPDATE_FLOOR_SECONDS,
     STORAGE_DISPLAY_MODE,
     STORAGE_POWER_STATE,
     STORAGE_SAVED_SCHEDULE,
     STORAGE_WANTED_OFF,
     STORAGE_WANTED_ON,
+    UPDATE_INTERVAL_DARK_SECONDS,
+    UPDATE_INTERVAL_FLOOR_SECONDS,
     UPDATE_INTERVAL_SECONDS,
 )
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
+from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
 
 from .const import (
@@ -808,6 +814,305 @@ async def test_leaving_manual_mode_gives_the_schedule_back(
     assert hass.states.get(switch_entity_id(hass)).state == "on"
 
 
+@pytest.mark.parametrize(
+    ("slideshow", "expected"),
+    [
+        # Half the slideshow, between the floor and the plain interval.
+        (100, 50),
+        (120, UPDATE_INTERVAL_SECONDS),
+        # A slideshow slower than two minutes is already slower than the
+        # poll, so the rate the dashboard is worth stands.
+        (600, UPDATE_INTERVAL_SECONDS),
+        (3600, UPDATE_INTERVAL_SECONDS),
+        # A frame flipping every few seconds does not get a poll every few
+        # seconds: the floor holds the traffic down.
+        (60, UPDATE_INTERVAL_FLOOR_SECONDS),
+        (10, UPDATE_INTERVAL_FLOOR_SECONDS),
+        # Nothing to go by, so nothing changes.
+        (None, UPDATE_INTERVAL_SECONDS),
+        (0, UPDATE_INTERVAL_SECONDS),
+        (-60, UPDATE_INTERVAL_SECONDS),
+        ("600", UPDATE_INTERVAL_SECONDS),
+        (True, UPDATE_INTERVAL_SECONDS),
+    ],
+)
+async def test_the_poll_is_paced_by_the_slideshow(
+    hass: HomeAssistant,
+    config_entry: MockConfigEntry,
+    mock_client: AsyncMock,
+    frame: dict,
+    slideshow: object,
+    expected: int,
+) -> None:
+    """How fast the frame moves on decides how often it is read."""
+    frame["slideshow_interval"] = slideshow
+
+    config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+
+    coordinator: AuraFramesCoordinator = config_entry.runtime_data
+    assert coordinator.update_interval == timedelta(seconds=expected)
+
+
+async def test_a_quickened_poll_really_fires_that_often(
+    hass: HomeAssistant,
+    config_entry: MockConfigEntry,
+    mock_client: AsyncMock,
+    frame: dict,
+) -> None:
+    """The interval is not a number in a field: it has to move the clock.
+
+    Setting update_interval does not reschedule anything by itself, so this
+    is the test that the new rate lands in the refresh the coordinator
+    schedules when the poll it was computed in returns.
+    """
+    frame["slideshow_interval"] = 60
+
+    config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+
+    mock_client.get_frame.reset_mock()
+    async_fire_time_changed(
+        hass,
+        dt_util.utcnow() + timedelta(seconds=UPDATE_INTERVAL_FLOOR_SECONDS + 1),
+    )
+    await hass.async_block_till_done()
+
+    assert mock_client.get_frame.call_count == 1
+
+
+async def test_a_slideshow_changed_in_the_app_repaces_the_poll(
+    hass: HomeAssistant,
+    init_integration: MockConfigEntry,
+    mock_client: AsyncMock,
+    frame: dict,
+) -> None:
+    """The setting lives in the Aura app, so it can change under us."""
+    coordinator: AuraFramesCoordinator = init_integration.runtime_data
+    assert coordinator.update_interval == timedelta(seconds=UPDATE_INTERVAL_SECONDS)
+
+    frame["slideshow_interval"] = 60
+    async_fire_time_changed(
+        hass,
+        dt_util.utcnow() + timedelta(seconds=UPDATE_INTERVAL_SECONDS + 1),
+    )
+    await hass.async_block_till_done()
+
+    assert coordinator.update_interval == timedelta(
+        seconds=UPDATE_INTERVAL_FLOOR_SECONDS
+    )
+
+
+async def test_a_failed_poll_leaves_the_pace_alone(
+    hass: HomeAssistant,
+    init_integration: MockConfigEntry,
+    mock_client: AsyncMock,
+) -> None:
+    """A bridged failure hands back the last reading and reads no field."""
+    coordinator: AuraFramesCoordinator = init_integration.runtime_data
+    coordinator.update_interval = timedelta(seconds=UPDATE_INTERVAL_FLOOR_SECONDS)
+
+    mock_client.get_frame.side_effect = AuraApiError("DNS again")
+    async_fire_time_changed(
+        hass,
+        dt_util.utcnow() + timedelta(seconds=UPDATE_INTERVAL_FLOOR_SECONDS + 1),
+    )
+    await hass.async_block_till_done()
+
+    assert coordinator.update_interval == timedelta(
+        seconds=UPDATE_INTERVAL_FLOOR_SECONDS
+    )
+
+
+async def turn_the_display(hass: HomeAssistant, state: str) -> None:
+    """Press the switch the way a user or an automation would."""
+    await hass.services.async_call(
+        "switch",
+        f"turn_{state}",
+        {"entity_id": switch_entity_id(hass)},
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+
+
+async def test_a_display_held_off_is_read_less_often(
+    hass: HomeAssistant,
+    init_integration: MockConfigEntry,
+    mock_client: AsyncMock,
+    frame: dict,
+) -> None:
+    """A dark frame has no photo that could go stale.
+
+    The slideshow here would otherwise pull the poll down to the floor, so
+    this also says which of the two decides.
+    """
+    frame["slideshow_interval"] = 60
+    coordinator: AuraFramesCoordinator = init_integration.runtime_data
+
+    await turn_the_display(hass, "off")
+    async_fire_time_changed(
+        hass,
+        dt_util.utcnow() + timedelta(seconds=UPDATE_INTERVAL_SECONDS + 1),
+    )
+    await hass.async_block_till_done()
+
+    assert coordinator.update_interval == timedelta(
+        seconds=UPDATE_INTERVAL_DARK_SECONDS
+    )
+
+    # And the slower rate is what the clock then goes by: a minute later
+    # there is nothing to read, five minutes later there is.
+    mock_client.get_frame.reset_mock()
+    async_fire_time_changed(
+        hass,
+        dt_util.utcnow() + timedelta(seconds=UPDATE_INTERVAL_SECONDS + 1),
+    )
+    await hass.async_block_till_done()
+    assert mock_client.get_frame.call_count == 0
+
+    async_fire_time_changed(
+        hass,
+        dt_util.utcnow() + timedelta(seconds=UPDATE_INTERVAL_DARK_SECONDS + 1),
+    )
+    await hass.async_block_till_done()
+    assert mock_client.get_frame.call_count == 1
+
+
+async def test_switching_the_display_on_quickens_the_poll_again(
+    hass: HomeAssistant,
+    init_integration: MockConfigEntry,
+    mock_client: AsyncMock,
+) -> None:
+    """A press reads the frame, so the rate is back before the slow poll is.
+
+    Waiting for the next reading at the dark rate would mean up to five
+    minutes of an out-of-date photo on a frame that is lit again.
+    """
+    coordinator: AuraFramesCoordinator = init_integration.runtime_data
+    await turn_the_display(hass, "off")
+    async_fire_time_changed(
+        hass,
+        dt_util.utcnow() + timedelta(seconds=UPDATE_INTERVAL_SECONDS + 1),
+    )
+    await hass.async_block_till_done()
+    assert coordinator.update_interval == timedelta(
+        seconds=UPDATE_INTERVAL_DARK_SECONDS
+    )
+
+    await turn_the_display(hass, "on")
+    # Only far enough for the debouncer behind the press, nowhere near the
+    # dark rate.
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=11))
+    await hass.async_block_till_done()
+
+    assert coordinator.update_interval == timedelta(seconds=UPDATE_INTERVAL_SECONDS)
+
+
+async def settle(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory | None = None,
+    age: int = 0,
+) -> None:
+    """Let the refreshes the setup itself asked for finish, and age them.
+
+    Setting the integration up requests more than one refresh, and the
+    coordinator's debouncer runs the surplus a few seconds later. A test
+    that counts requests has to let those land first, or it counts them
+    instead of its own.
+    """
+    await hass.async_block_till_done()
+    if freezer is not None:
+        freezer.tick(timedelta(seconds=age))
+        await hass.async_block_till_done()
+
+
+async def ask_for_an_update(hass: HomeAssistant, entity_id: str) -> None:
+    """Call the service a dashboard card's tap action would call.
+
+    homeassistant.update_entity lives in the homeassistant integration,
+    which a test harness does not set up by itself.
+    """
+    assert await async_setup_component(hass, "homeassistant", {})
+    await hass.services.async_call(
+        "homeassistant",
+        "update_entity",
+        {"entity_id": entity_id},
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+
+
+async def test_an_asked_for_update_reads_the_frame(
+    hass: HomeAssistant,
+    init_integration: MockConfigEntry,
+    mock_client: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """A dashboard card can fetch the current photo instead of waiting."""
+    await settle(hass, freezer, REQUESTED_UPDATE_FLOOR_SECONDS + 1)
+    mock_client.get_frame.reset_mock()
+
+    await ask_for_an_update(hass, switch_entity_id(hass))
+
+    assert mock_client.get_frame.call_count == 1
+
+
+async def test_an_asked_for_update_right_after_a_reading_is_dropped(
+    hass: HomeAssistant,
+    init_integration: MockConfigEntry,
+    mock_client: AsyncMock,
+) -> None:
+    """The setup poll just read the frame, so there is nothing to ask for."""
+    await settle(hass)
+    mock_client.get_frame.reset_mock()
+
+    await ask_for_an_update(hass, switch_entity_id(hass))
+
+    assert mock_client.get_frame.call_count == 0
+
+
+async def test_every_entity_shares_the_one_floor(
+    hass: HomeAssistant,
+    init_integration: MockConfigEntry,
+    mock_client: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """A view holding several entities must not become a burst of requests.
+
+    They all come from the same single request, so the second entity asked
+    has its answer already.
+    """
+    await settle(hass, freezer, REQUESTED_UPDATE_FLOOR_SECONDS + 1)
+    mock_client.get_frame.reset_mock()
+
+    for entity_id in (switch_entity_id(hass), select_entity_id(hass)):
+        await ask_for_an_update(hass, entity_id)
+
+    assert mock_client.get_frame.call_count == 1
+
+
+async def test_a_scheduled_poll_puts_the_floor_back(
+    hass: HomeAssistant,
+    init_integration: MockConfigEntry,
+    mock_client: AsyncMock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """The floor measures the age of the reading, whoever fetched it."""
+    await settle(hass, freezer, REQUESTED_UPDATE_FLOOR_SECONDS + 1)
+    async_fire_time_changed(
+        hass,
+        dt_util.utcnow() + timedelta(seconds=UPDATE_INTERVAL_SECONDS + 1),
+    )
+    await hass.async_block_till_done()
+    mock_client.get_frame.reset_mock()
+
+    await ask_for_an_update(hass, switch_entity_id(hass))
+
+    assert mock_client.get_frame.call_count == 0
+
+
 async def test_polling_stops_asking_for_the_schedule(
     hass: HomeAssistant,
     init_integration: MockConfigEntry,
@@ -898,7 +1203,7 @@ async def test_a_real_model_field_wins_over_the_aspect_ratio(
 ) -> None:
     """The aspect ratio only stands in while the API reports no model."""
     device = frame_device(hass, init_integration)
-    assert device.model == "16:10"
+    assert device.model == "landscape_4_3"
 
     frame["model"] = "Carver Mat"
     async_fire_time_changed(
@@ -1041,19 +1346,27 @@ async def test_entities_go_unavailable_once_the_outage_outlasts_the_bridge(
     hass: HomeAssistant,
     init_integration: MockConfigEntry,
     mock_client: AsyncMock,
+    freezer: FrozenDateTimeFactory,
 ) -> None:
-    """Bridging is for a blip; a real outage still has to be visible."""
+    """Bridging is for a blip; a real outage still has to be visible.
+
+    What ends it is the age of the reading, not a number of failed polls:
+    the rate they are tried at follows the frame's slideshow.
+    """
     entity_id = wifi_entity_id(hass)
+    await settle(hass)
     mock_client.get_frame.side_effect = AuraApiError("weg")
     mock_client.get_frame.reset_mock()
 
-    await poll(hass, MAX_BRIDGED_POLL_FAILURES)
-    # Every one of those polls has to have been tried, or the bridge would
-    # look longer than it is.
-    assert mock_client.get_frame.call_count == MAX_BRIDGED_POLL_FAILURES
+    await settle(hass, freezer, BRIDGED_OUTAGE_SECONDS - 10)
+    await poll(hass)
+    # The polls have to have been tried, or the bridge would look longer
+    # than it is.
+    assert mock_client.get_frame.call_count >= 1
     assert hass.states.get(entity_id).state == "WLAN"
 
-    await poll(hass, MAX_BRIDGED_POLL_FAILURES + 1)
+    await settle(hass, freezer, 20)
+    await poll(hass)
     assert hass.states.get(entity_id).state == "unavailable"
 
 
@@ -1062,12 +1375,18 @@ async def test_a_good_poll_clears_the_bridge(
     init_integration: MockConfigEntry,
     mock_client: AsyncMock,
     frame: dict,
+    freezer: FrozenDateTimeFactory,
 ) -> None:
-    """Otherwise scattered failures would add up to an outage over days."""
+    """Otherwise scattered failures would add up to an outage over days.
+
+    Hours pass in here, nearly a whole bridge between each failure and the
+    good poll that clears it, and the entities never go dark.
+    """
     entity_id = wifi_entity_id(hass)
 
-    for _ in range(MAX_BRIDGED_POLL_FAILURES * 2):
+    for _ in range(4):
         mock_client.get_frame.side_effect = AuraApiError("weg")
+        await settle(hass, freezer, BRIDGED_OUTAGE_SECONDS - 60)
         await poll(hass)
         mock_client.get_frame.side_effect = lambda *args, **kwargs: frame
         await poll(hass)
@@ -1110,3 +1429,36 @@ def test_the_debug_settings_line_leaves_out_what_a_log_should_not_carry() -> Non
         "name": "Flur",
         "scheduled_display_sleep": True,
     }
+
+
+@pytest.mark.parametrize(
+    ("heartbeat_age", "expected"),
+    [
+        # Older than a poll, and well inside the grace window: a quicker
+        # poll must not make this flap, since how often the frame reports in
+        # is the frame's own business.
+        (UPDATE_INTERVAL_SECONDS * 3, True),
+        (ONLINE_GRACE_SECONDS - 60, True),
+        (ONLINE_GRACE_SECONDS + 60, False),
+    ],
+)
+async def test_the_online_window_does_not_follow_the_poll_rate(
+    hass: HomeAssistant,
+    init_integration: MockConfigEntry,
+    frame: dict,
+    freezer: FrozenDateTimeFactory,
+    heartbeat_age: int,
+    expected: bool,
+) -> None:
+    """The frame's heartbeat is read, not written, by this integration."""
+    coordinator: AuraFramesCoordinator = init_integration.runtime_data
+    # The clock moves first: the age is meant to be the heartbeat's age at
+    # the moment it is read, not when it was written into the fixture.
+    await settle(hass, freezer, UPDATE_INTERVAL_SECONDS + 1)
+    beat = dt_util.utcnow() - timedelta(seconds=heartbeat_age)
+    frame["frame_environment"] = {
+        "last_online_at": beat.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    }
+    await poll(hass)
+
+    assert coordinator.is_online() is expected

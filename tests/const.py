@@ -28,8 +28,11 @@ FRAME = {
     "num_assets": 7,
     "wifi_network": "WLAN",
     "software_version": "9.1",
-    "display_aspect_ratio": "16:10",
+    "display_aspect_ratio": "landscape_4_3",
     "time_zone": "Europe/Berlin",
+    # Ten minutes, as a real frame reported its own slideshow setting. Half
+    # of it is the plain poll interval, so this changes no other test.
+    "slideshow_interval": 600,
     "scheduled_display_sleep": True,
     "scheduled_display_on_at": "1969-12-31T07:30:00.000Z",
     "scheduled_display_off_at": "1969-12-31T22:00:00.000Z",
