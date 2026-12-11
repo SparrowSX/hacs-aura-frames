@@ -1,8 +1,10 @@
 {
   "domain": "aura_frames",
   "name": "Aura Frames",
+  "categories": ["productivity_information.documents_photos"],
   "codeowners": ["@SparrowSX"],
   "config_flow": true,
+  "connectivity": ["cloud"],
   "documentation": "https://github.com/SparrowSX/hacs-aura-frames",
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/SparrowSX/hacs-aura-frames/issues",
