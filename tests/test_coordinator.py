@@ -898,7 +898,7 @@ async def test_a_real_model_field_wins_over_the_aspect_ratio(
 ) -> None:
     """The aspect ratio only stands in while the API reports no model."""
     device = frame_device(hass, init_integration)
-    assert device.model == "16:10"
+    assert device.model == "landscape_4_3"
 
     frame["model"] = "Carver Mat"
     async_fire_time_changed(
